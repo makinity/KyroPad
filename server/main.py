@@ -277,8 +277,9 @@ async def handleMessage(websocket) -> None:
 # Server lifecycle
 # ---------------------------------------------------------------------------
 
-# Shared asyncio event — the tray "Exit" handler sets this to trigger shutdown.
+# Shared asyncio event & loop — the tray "Exit" handler sets this to trigger clean shutdown.
 _stopEvent: asyncio.Event | None = None
+_serverLoop: asyncio.AbstractEventLoop | None = None
 
 
 def getLocalIp() -> str:
@@ -295,7 +296,8 @@ def getLocalIp() -> str:
 
 async def runServer() -> None:
     """Start the WebSocket server and block until the stop event is set."""
-    global _stopEvent
+    global _stopEvent, _serverLoop
+    _serverLoop = asyncio.get_running_loop()
     _stopEvent = asyncio.Event()
 
     local_ip = getLocalIp()
@@ -348,12 +350,9 @@ def _onTrayExit(icon, item) -> None:
     """
     logger.info("Exit requested from system tray.")
 
-    # Signal the running event loop from a different thread.
-    if _stopEvent is not None:
-        # get_event_loop is safe here because the asyncio thread already
-        # created and set the running loop.
-        loop = asyncio.get_event_loop()
-        loop.call_soon_threadsafe(_stopEvent.set)
+    # Signal the running event loop thread-safely.
+    if _stopEvent is not None and _serverLoop is not None and _serverLoop.is_running():
+        _serverLoop.call_soon_threadsafe(_stopEvent.set)
 
     icon.stop()
 
@@ -364,6 +363,7 @@ def startTrayIcon() -> None:
 
     menu = pystray.Menu(
         pystray.MenuItem("KyroPad — Running", lambda: None, enabled=False),
+        pystray.MenuItem(lambda item: f"URL: http://{getLocalIp()}:{PORT}", lambda: None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Exit", _onTrayExit),
     )
@@ -382,7 +382,20 @@ def startTrayIcon() -> None:
 # Entry point
 # ---------------------------------------------------------------------------
 
+def _isPortInUse(port: int) -> bool:
+    """Return True if another process is already listening on the given port."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
 if __name__ == "__main__":
+    if _isPortInUse(PORT):
+        logger.info("KyroPad is already running on port %d. Exiting duplicate instance.", PORT)
+        sys.exit(0)
+
     # Start the WebSocket server in a background daemon thread so it does not
     # block the main thread, which pystray requires to own the tray icon on
     # Windows.
